@@ -20,10 +20,13 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 
 import io.github.microcks.domain.Operation;
+import io.github.microcks.domain.Resource;
 import io.github.microcks.domain.Service;
+import io.github.microcks.repository.ResourceRepository;
 import org.skyscreamer.jsonassert.JSONAssert;
 import org.skyscreamer.jsonassert.JSONCompareMode;
 import org.skyscreamer.jsonassert.comparator.ArraySizeComparator;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.http.client.HttpRedirects;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.http.HttpEntity;
@@ -32,6 +35,8 @@ import org.springframework.http.HttpMethod;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.UUID;
 
@@ -49,6 +54,9 @@ class RestControllerIT extends AbstractBaseIT {
 
    @MockitoSpyBean
    private RestController restController;
+
+   @Autowired
+   private ResourceRepository resourceRepository;
 
    @Test
    void testOpenAPIMocking() {
@@ -107,6 +115,67 @@ class RestControllerIT extends AbstractBaseIT {
             requestEntity, String.class);
       assertEquals(400, response.getStatusCode().value());
       assertEquals("[string found, number expected]", response.getBody());
+   }
+
+   @Test
+   void testOpenAPIMockingWithValidationAfterReimport() {
+      // Upload Pastry reference artifact.
+      uploadArtifactFile("target/test-classes/io/github/microcks/util/openapi/pastry-with-details-openapi.yaml", true);
+
+      HttpHeaders headers = new HttpHeaders();
+      headers.setContentType(MediaType.APPLICATION_JSON);
+      headers.setAccept(List.of(MediaType.APPLICATION_JSON));
+      HttpEntity<String> requestEntity = new HttpEntity<>("{\"price\":2.6}", headers);
+
+      // Validate twice so that the second call uses the cached request schema.
+      for (int i = 0; i < 2; i++) {
+         ResponseEntity<String> response = restTemplate.exchange("/rest-valid/pastry-details/1.0.0/pastry/Eclair+Cafe",
+               HttpMethod.PATCH, requestEntity, String.class);
+         assertEquals(200, response.getStatusCode().value());
+      }
+
+      // Re-import same artifact with a stricter schema: price must now be at most 2.5.
+      uploadArtifactFile(
+            "target/test-classes/io/github/microcks/util/openapi/reimport/pastry-with-details-openapi.yaml", true);
+
+      // Validation must use the new schema and not the cached one.
+      ResponseEntity<String> response = restTemplate.exchange("/rest-valid/pastry-details/1.0.0/pastry/Eclair+Cafe",
+            HttpMethod.PATCH, requestEntity, String.class);
+      assertEquals(400, response.getStatusCode().value());
+      assertEquals("[must have a maximum value of 2.5]", response.getBody());
+   }
+
+   @Test
+   void testOpenAPIMockingWithValidationAfterContentUpdate() throws Exception {
+      // Upload Pastry reference artifact.
+      uploadArtifactFile("target/test-classes/io/github/microcks/util/openapi/pastry-with-details-openapi.yaml", true);
+
+      HttpHeaders headers = new HttpHeaders();
+      headers.setContentType(MediaType.APPLICATION_JSON);
+      headers.setAccept(List.of(MediaType.APPLICATION_JSON));
+      HttpEntity<String> requestEntity = new HttpEntity<>("{\"price\":2.6}", headers);
+
+      // Validate twice so that the second call uses the cached request schema.
+      for (int i = 0; i < 2; i++) {
+         ResponseEntity<String> response = restTemplate.exchange("/rest-valid/pastry-details/1.0.0/pastry/Eclair+Cafe",
+               HttpMethod.PATCH, requestEntity, String.class);
+         assertEquals(200, response.getStatusCode().value());
+      }
+
+      // Update specification content while keeping the same resource id (like a repository snapshot import does).
+      Service service = serviceRepository.findByNameAndVersion("pastry-details", "1.0.0");
+      Resource resource = resourceRepository.findMainByServiceId(service.getId()).getFirst();
+      String resourceId = resource.getId();
+      resource.setContent(Files.readString(
+            Path.of("target/test-classes/io/github/microcks/util/openapi/reimport/pastry-with-details-openapi.yaml")));
+      resourceRepository.save(resource);
+      assertEquals(resourceId, resourceRepository.findMainByServiceId(service.getId()).getFirst().getId());
+
+      // Validation must use the updated content and not the cached schema.
+      ResponseEntity<String> response = restTemplate.exchange("/rest-valid/pastry-details/1.0.0/pastry/Eclair+Cafe",
+            HttpMethod.PATCH, requestEntity, String.class);
+      assertEquals(400, response.getStatusCode().value());
+      assertEquals("[must have a maximum value of 2.5]", response.getBody());
    }
 
    @Test
