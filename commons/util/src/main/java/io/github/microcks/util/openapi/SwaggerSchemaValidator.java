@@ -17,6 +17,9 @@ package io.github.microcks.util.openapi;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import io.github.microcks.util.JsonSchemaDialect;
+import io.github.microcks.util.JsonSchemaValidator;
+import io.github.microcks.util.openapi.OpenAPISchemaValidator.MessageSchema;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -69,11 +72,29 @@ public class SwaggerSchemaValidator {
     */
    public static List<String> validateJsonMessage(JsonNode specificationNode, JsonNode jsonNode,
          String messagePathPointer, String namespace) {
+      MessageSchema messageSchema = buildMessageSchema(specificationNode, messagePathPointer, namespace);
+      if (!messageSchema.errors().isEmpty()) {
+         return messageSchema.errors();
+      }
+      return JsonSchemaValidator.validateJson(messageSchema.schema(), jsonNode);
+   }
+
+   /**
+    * Build the compiled JsonSchema of a Swagger message (response or request) so that it can be reused to validate many
+    * messages with {@link JsonSchemaValidator#validateJson(com.networknt.schema.JsonSchema, JsonNode)}.
+    * @param specificationNode  The Swagger full specification as a Jackson node
+    * @param messagePathPointer A JSON Pointer for accessing expected message definition within spec
+    * @param namespace          Namespace definition to resolve relative dependencies in Swagger schema
+    * @return The message schema, or the errors explaining why it cannot be found in specification
+    */
+   public static MessageSchema buildMessageSchema(JsonNode specificationNode, String messagePathPointer,
+         String namespace) {
       // Extract specific content type node for message node.
       JsonNode messageNode = specificationNode.at(messagePathPointer);
       if (messageNode == null || messageNode.isMissingNode()) {
          log.debug("messagePathPointer {} is not a valid JSON Pointer", messagePathPointer);
-         return List.of("messagePathPointer does not represent a valid JSON Pointer in OpenAPI specification");
+         return MessageSchema
+               .ofErrors("messagePathPointer does not represent a valid JSON Pointer in OpenAPI specification");
       }
       // Message node can be just a reference.
       if (messageNode.has("$ref")) {
@@ -82,7 +103,8 @@ public class SwaggerSchemaValidator {
       }
       if (messageNode == null || messageNode.isMissingNode()) {
          log.debug("Schema node for message cannot be found into Swagger specification");
-         return List.of("messagePathPointer does not represent an existing JSON Pointer in OpenAPI specification");
+         return MessageSchema
+               .ofErrors("messagePathPointer does not represent an existing JSON Pointer in OpenAPI specification");
       }
 
       // Build a schema object with responseNode schema as root and by importing
@@ -90,6 +112,7 @@ public class SwaggerSchemaValidator {
       JsonNode schemaNode = messageNode.path("schema").deepCopy();
       ((ObjectNode) schemaNode).set("definitions", specificationNode.path("definitions").deepCopy());
 
-      return OpenAPISchemaValidator.validateJson(schemaNode, jsonNode, namespace);
+      return MessageSchema
+            .of(OpenAPISchemaValidator.buildJsonSchema(schemaNode, namespace, JsonSchemaDialect.DRAFT_2020_12));
    }
 }

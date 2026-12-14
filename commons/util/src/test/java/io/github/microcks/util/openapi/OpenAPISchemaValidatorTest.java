@@ -16,6 +16,7 @@
 package io.github.microcks.util.openapi;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import io.github.microcks.util.JsonSchemaValidator;
 import org.apache.commons.io.FileUtils;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -256,6 +257,47 @@ class OpenAPISchemaValidatorTest {
       errors = OpenAPISchemaValidator.validateJsonMessage(openAPISpec, contentNode,
             "/paths/~1accounts~1{accountId}/get/responses/200", "application/json");
       assertTrue(errors.isEmpty());
+   }
+
+   @Test
+   void testReuseMessageSchemaFromOpenAPIResource() {
+      JsonNode openAPISpec = null;
+      JsonNode validNode = null;
+      JsonNode invalidNode = null;
+      try {
+         String openAPIText = FileUtils.readFileToString(
+               new File("target/test-classes/io/github/microcks/util/openapi/response-refs-openapi.yaml"),
+               StandardCharsets.UTF_8);
+         openAPISpec = OpenAPISchemaValidator.getJsonNodeForSchema(openAPIText);
+         validNode = OpenAPISchemaValidator
+               .getJsonNode("[ { \"resourceId\": \"396be545-e2d4-4497-a5b5-700e89ab99c0\" } ]");
+         invalidNode = OpenAPISchemaValidator.getJsonNode("[ { \"resourceId\": 42 } ]");
+      } catch (Exception e) {
+         fail("Exception should not be thrown", e);
+      }
+
+      // Build the message schema once.
+      OpenAPISchemaValidator.MessageSchema messageSchema = OpenAPISchemaValidator.buildMessageSchema(openAPISpec,
+            "/paths/~1accounts/get/responses/200", "application/json", null);
+      assertTrue(messageSchema.errors().isEmpty());
+      assertNotNull(messageSchema.schema());
+      messageSchema.schema().initializeValidators();
+
+      // Reuse it for many messages and check results are the same as with one-shot validation.
+      for (int i = 0; i < 3; i++) {
+         assertTrue(JsonSchemaValidator.validateJson(messageSchema.schema(), validNode).isEmpty());
+         List<String> errors = JsonSchemaValidator.validateJson(messageSchema.schema(), invalidNode);
+         assertEquals(OpenAPISchemaValidator.validateJsonMessage(openAPISpec, invalidNode,
+               "/paths/~1accounts/get/responses/200", "application/json"), errors);
+         assertFalse(errors.isEmpty());
+      }
+
+      // Unknown message pointer gives errors and no schema.
+      messageSchema = OpenAPISchemaValidator.buildMessageSchema(openAPISpec, "/paths/~1unknown/get/responses/200",
+            "application/json", null);
+      assertNull(messageSchema.schema());
+      assertEquals(List.of("messagePathPointer does not represent a valid JSON Pointer in OpenAPI specification"),
+            messageSchema.errors());
    }
 
    @Test

@@ -22,11 +22,13 @@ import io.github.microcks.domain.ResourceType;
 import io.github.microcks.domain.Service;
 import io.github.microcks.repository.ResourceRepository;
 import io.github.microcks.repository.ServiceRepository;
+import io.github.microcks.util.JsonSchemaValidator;
 import io.github.microcks.util.OperationPathPattern;
 import io.github.microcks.util.ParameterConstraintUtil;
 import io.github.microcks.util.SafeLogger;
 import io.github.microcks.util.delay.DelaySpec;
 import io.github.microcks.util.openapi.OpenAPISchemaValidator;
+import io.github.microcks.util.openapi.OpenAPISchemaValidator.MessageSchema;
 import io.github.microcks.util.openapi.OpenAPITestRunner;
 import io.github.microcks.util.tracing.CommonAttributes;
 import io.github.microcks.util.tracing.CommonEvents;
@@ -54,7 +56,10 @@ import javax.annotation.CheckForNull;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 
 /**
@@ -80,6 +85,22 @@ public class RestController {
 
    @Value("${validation.resourceUrl}")
    private String validationResourceUrl;
+
+   /** Maximum number of request schemas kept in cache. */
+   private static final int REQUEST_SCHEMAS_CACHE_SIZE = 512;
+
+   /**
+    * Compiled request schemas, keyed by resource id, resource content fingerprint, operation and content type. Any
+    * change of specification content leads to a new key, so entries never become stale: unused ones are evicted as
+    * least recently used.
+    */
+   private final Map<String, MessageSchema> requestSchemasCache = Collections
+         .synchronizedMap(new LinkedHashMap<>(16, 0.75f, true) {
+            @Override
+            protected boolean removeEldestEntry(Map.Entry<String, MessageSchema> eldest) {
+               return size() > REQUEST_SCHEMAS_CACHE_SIZE;
+            }
+         });
 
    /**
     * Build a RestController with required dependencies.
@@ -235,6 +256,49 @@ public class RestController {
    /** Get the errors from OpenAPI/Swagger schema validation. */
    private List<String> getErrors(String body, MockInvocationContext ic, String shortContentType,
          Resource openapiSpecResource) {
+      // Get body content as a string.
+      JsonNode contentNode = null;
+      try {
+         contentNode = OpenAPISchemaValidator.getJsonNode(body);
+      } catch (IOException ioe) {
+         log.debug("Response body cannot be accessed or transformed as Json, returning failure");
+      }
+
+      MessageSchema requestSchema = getRequestSchema(ic, shortContentType, openapiSpecResource);
+      if (!requestSchema.errors().isEmpty()) {
+         return requestSchema.errors();
+      }
+      return JsonSchemaValidator.validateJson(requestSchema.schema(), contentNode);
+   }
+
+   /** Get the compiled request schema of operation, from cache or by parsing the OpenAPI/Swagger specification. */
+   private MessageSchema getRequestSchema(MockInvocationContext ic, String shortContentType,
+         Resource openapiSpecResource) {
+      String content = openapiSpecResource.getContent();
+      String cacheKey = openapiSpecResource.getId() + "|" + (content != null ? content.length() : 0) + "|"
+            + Objects.hashCode(content) + "|" + ic.operation().getName() + "|" + shortContentType;
+      MessageSchema requestSchema = requestSchemasCache.get(cacheKey);
+      if (requestSchema != null) {
+         return requestSchema;
+      }
+
+      requestSchema = buildRequestSchema(ic, shortContentType, openapiSpecResource);
+      if (requestSchema.schema() != null) {
+         try {
+            // Load lazy validators now so that the schema can be shared between threads.
+            requestSchema.schema().initializeValidators();
+         } catch (RuntimeException re) {
+            log.debug("Request schema validators cannot be initialized, not caching it: {}", re.getMessage());
+            return requestSchema;
+         }
+      }
+      requestSchemasCache.put(cacheKey, requestSchema);
+      return requestSchema;
+   }
+
+   /** Build the compiled request schema of operation by parsing the OpenAPI/Swagger specification. */
+   private MessageSchema buildRequestSchema(MockInvocationContext ic, String shortContentType,
+         Resource openapiSpecResource) {
       boolean isOpenAPIv3 = !ResourceType.SWAGGER.equals(openapiSpecResource.getType());
 
       JsonNode openApiSpec = null;
@@ -247,25 +311,13 @@ public class RestController {
       // Extract JsonNode corresponding to operation.
       String verb = ic.operation().getName().split(" ")[0].toLowerCase();
       String path = ic.operation().getName().split(" ")[1].trim();
-
-      // Get body content as a string.
-      JsonNode contentNode = null;
-      try {
-         contentNode = OpenAPISchemaValidator.getJsonNode(body);
-      } catch (IOException ioe) {
-         log.debug("Response body cannot be accessed or transformed as Json, returning failure");
-      }
       String jsonPointer = "/paths/" + path.replace("/", "~1") + "/" + verb + "/requestBody";
 
-      List<String> errors = null;
       if (isOpenAPIv3) {
-         errors = OpenAPISchemaValidator.validateJsonMessage(openApiSpec, contentNode, jsonPointer, shortContentType,
-               validationResourceUrl);
-      } else {
-         errors = SwaggerSchemaValidator.validateJsonMessage(openApiSpec, contentNode, jsonPointer,
+         return OpenAPISchemaValidator.buildMessageSchema(openApiSpec, jsonPointer, shortContentType,
                validationResourceUrl);
       }
-      return errors;
+      return SwaggerSchemaValidator.buildMessageSchema(openApiSpec, jsonPointer, validationResourceUrl);
    }
 
    /** Process REST mock invocation. */

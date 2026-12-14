@@ -168,11 +168,33 @@ public class JsonSchemaValidator {
     */
    public static List<String> validateJson(JsonNode schemaNode, JsonNode jsonNode, String namespace,
          JsonSchemaDialect dialect) {
+      return validateJson(buildJsonSchema(schemaNode, namespace, dialect), jsonNode);
+   }
+
+   /**
+    * Build a compiled JsonSchema from a Json schema node. The returned schema can be used many times with
+    * {@link #validateJson(JsonSchema, JsonNode)}. Call {@code initializeValidators()} on it before sharing it between
+    * threads.
+    * @param schemaNode The Json schema specification as a Jackson node
+    * @param namespace  Namespace definition to resolve relative dependencies in Json schema
+    * @param dialect    The JSON Schema dialect to validate against (DRAFT_4 for OAS 3.0, DRAFT_2020_12 for OAS 3.1)
+    * @return The compiled JsonSchema
+    */
+   public static JsonSchema buildJsonSchema(JsonNode schemaNode, String namespace, JsonSchemaDialect dialect) {
+      return extractJsonSchemaNode(schemaNode, namespace, toVersionFlag(dialect));
+   }
+
+   /**
+    * Validate a Json object against an already compiled JsonSchema. See
+    * {@link #validateJson(JsonNode, JsonNode, String, JsonSchemaDialect)} for validation semantics.
+    * @param jsonSchema The compiled JsonSchema
+    * @param jsonNode   The Json object as a Jackson node
+    * @return The list of validation failure messages. If empty, json object is valid !
+    */
+   public static List<String> validateJson(JsonSchema jsonSchema, JsonNode jsonNode) {
       List<String> errors = new ArrayList<>();
 
-      final JsonSchema jsonSchemaNode = extractJsonSchemaNode(schemaNode, namespace, toVersionFlag(dialect));
-
-      Set<ValidationMessage> messages = jsonSchemaNode.validate(jsonNode, executionContext -> {
+      Set<ValidationMessage> messages = jsonSchema.validate(jsonNode, executionContext -> {
          executionContext.getExecutionConfig().setFormatAssertionsEnabled(true);
          executionContext.getExecutionConfig().setLocale(Locale.US);
       });

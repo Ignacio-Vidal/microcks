@@ -20,6 +20,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.fasterxml.jackson.dataformat.yaml.YAMLFactory;
+import com.networknt.schema.JsonSchema;
 import io.github.microcks.util.JsonSchemaDialect;
 import io.github.microcks.util.JsonSchemaValidator;
 import org.slf4j.Logger;
@@ -203,11 +204,31 @@ public class OpenAPISchemaValidator {
     */
    public static List<String> validateJsonMessage(JsonNode specificationNode, JsonNode jsonNode,
          String messagePathPointer, String contentType, String namespace) {
+      MessageSchema messageSchema = buildMessageSchema(specificationNode, messagePathPointer, contentType, namespace);
+      if (!messageSchema.errors().isEmpty()) {
+         return messageSchema.errors();
+      }
+      return JsonSchemaValidator.validateJson(messageSchema.schema(), jsonNode);
+   }
+
+   /**
+    * Build the compiled JsonSchema of an OpenAPI message (response or request) so that it can be reused to validate
+    * many messages with {@link JsonSchemaValidator#validateJson(JsonSchema, JsonNode)}. See
+    * {@link #validateJsonMessage(JsonNode, JsonNode, String, String, String)} for parameters semantics.
+    * @param specificationNode  The OpenAPI full specification as a Jackson node
+    * @param messagePathPointer A JSON Pointer for accessing expected message definition within spec
+    * @param contentType        The Content-Type of the message to valid
+    * @param namespace          Namespace definition to resolve relative dependencies in OpenAPI schema
+    * @return The message schema, or the errors explaining why it cannot be found in specification
+    */
+   public static MessageSchema buildMessageSchema(JsonNode specificationNode, String messagePathPointer,
+         String contentType, String namespace) {
       // Extract specific content type node for message node.
       JsonNode messageNode = specificationNode.at(messagePathPointer);
       if (messageNode == null || messageNode.isMissingNode()) {
          log.debug("messagePathPointer {} is not a valid JSON Pointer", messagePathPointer);
-         return List.of("messagePathPointer does not represent a valid JSON Pointer in OpenAPI specification");
+         return MessageSchema
+               .ofErrors("messagePathPointer does not represent a valid JSON Pointer in OpenAPI specification");
       }
       // Message node can be just a reference.
       if (messageNode.has("$ref")) {
@@ -218,7 +239,8 @@ public class OpenAPISchemaValidator {
       messageNode = getMessageContentNode(messageNode, contentType);
       if (messageNode == null || messageNode.isMissingNode()) {
          log.debug("content for {} cannot be found into OpenAPI specification", contentType);
-         return List.of("messagePathPointer does not represent an existing JSON Pointer in OpenAPI specification");
+         return MessageSchema
+               .ofErrors("messagePathPointer does not represent an existing JSON Pointer in OpenAPI specification");
       }
 
       // Build a schema object with responseNode schema as root and by importing
@@ -226,12 +248,42 @@ public class OpenAPISchemaValidator {
       JsonNode schemaNode = messageNode.path("schema").deepCopy();
       if (schemaNode == null || schemaNode.isMissingNode()) {
          log.debug("schema for {} cannot be found into OpenAPI specification", messageNode);
-         return List.of("schemaPathPointer does not represent an existing JSON Pointer in OpenAPI specification");
+         return MessageSchema
+               .ofErrors("schemaPathPointer does not represent an existing JSON Pointer in OpenAPI specification");
       }
       ((ObjectNode) schemaNode).set(JSON_SCHEMA_COMPONENTS_ELEMENT,
             specificationNode.path(JSON_SCHEMA_COMPONENTS_ELEMENT).deepCopy());
 
-      return validateJson(schemaNode, jsonNode, namespace, resolveDialect(specificationNode));
+      return MessageSchema.of(buildJsonSchema(schemaNode, namespace, resolveDialect(specificationNode)));
+   }
+
+   /**
+    * Convert an OpenAPI schema node into a Json schema and compile it. The schema node is modified by the conversion.
+    * @param schemaNode The OpenAPI schema specification as a Jackson node
+    * @param namespace  Namespace definition to resolve relative dependencies in OpenAPI schema
+    * @param dialect    The JSON Schema dialect to validate against (DRAFT_4 for OAS 3.0, DRAFT_2020_12 for OAS 3.1)
+    * @return The compiled JsonSchema
+    */
+   public static JsonSchema buildJsonSchema(JsonNode schemaNode, String namespace, JsonSchemaDialect dialect) {
+      return JsonSchemaValidator.buildJsonSchema(convertOpenAPISchemaToJsonSchema(schemaNode), namespace, dialect);
+   }
+
+   /**
+    * The compiled JsonSchema of an OpenAPI message, or the errors explaining why it cannot be built.
+    * @param schema The compiled JsonSchema, null if errors is not empty
+    * @param errors The errors found while looking for message schema in specification
+    */
+   public record MessageSchema(JsonSchema schema, List<String> errors) {
+
+      /** Build a MessageSchema holding a compiled JsonSchema. */
+      public static MessageSchema of(JsonSchema schema) {
+         return new MessageSchema(schema, List.of());
+      }
+
+      /** Build a MessageSchema holding errors. */
+      public static MessageSchema ofErrors(String... errors) {
+         return new MessageSchema(null, List.of(errors));
+      }
    }
 
    /**
